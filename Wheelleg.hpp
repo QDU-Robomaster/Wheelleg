@@ -27,6 +27,7 @@ depends:
 #include <cstdint>
 #include <memory>
 
+#include "AtomImuCan.hpp"
 #include "CMD.hpp"
 #include "DMMotor.hpp"
 #include "LegVmc.hpp"
@@ -59,6 +60,9 @@ depends:
 class Wheelleg
 {
  public:
+  float leglength_pid_out_left_ = 0.0f;  // Raw left leg-length PID output, for Ozone.
+  float leglength_pid_out_right_ = 0.0f;  // Raw right leg-length PID output, for Ozone.
+
   /**
    * @brief 模式切换事件，通过 `GetEvent()` 的事件对象激活。
    *        Mode switch events, activated on the event object of `GetEvent()`.
@@ -130,10 +134,32 @@ class Wheelleg
     ///< Base leg length of the left and right legs in m
     std::array<float, 2> static_f0;  ///< 左右腿基础推力，单位 N
     ///< Base thrust of the left and right legs in N
+    float stretch_delta_l0;  ///< 拨轮 STRE/CH 后增加的腿长，单位 m
+    ///< Extra leg length applied when the RC wheel sits at the STRE/CH end, in m
+    float body_mass;  ///< 机体总质量（含腿、轮），单位 kg，用于重力补偿/支撑力
+    ///< Total robot mass (body + legs + wheels) in kg, used for gravity
+    ///< compensation / support force
+    float yaw_rate_scale;  ///< yaw 角速度反馈增益缩放系数，1.0 表示用 K 矩阵原值
+    ///< Scale applied to the yaw-rate feedback gain (k[3]/k[13]/k[23]/k[33]);
+    ///< 1.0 keeps the K-matrix value, 0.5 halves the yaw damping feedback
+    float yaw_angle_scale;  ///< yaw 角反馈增益缩放系数，1.0 表示用 K 矩阵原值
+    ///< Scale applied to the yaw-angle feedback gain (k[2]/k[12]/k[22]/k[32]);
+    ///< the new K matrix makes it ~60x the 10/14 value, which self-excites the
+    ///< yaw loop at 9-16 Hz; lowering it keeps the yaw-rate damping untouched
+    float dtheta_scale;  ///< 腿角速度反馈增益缩放系数，1.0 表示用 K 矩阵原值
+    ///< Scale applied to the K-matrix gains on d_theta (k[5], k[7], k[15], k[17],
+    ///< k[25], k[27], k[35], k[37]); 1.0 keeps the K-matrix value
+    float theta_scale;  ///< 腿角反馈增益缩放系数，1.0 表示用 K 矩阵原值
+    ///< Scale applied to the K-matrix gains on theta (k[4], k[6], k[14], k[16],
+    ///< k[24], k[26], k[34], k[36]); 1.0 keeps the K-matrix value. The new K makes
+    ///< the theta stiffness ~5x the 10/14 value, which shows up as a slow fore-aft
+    ///< sway; lowering it softens the balance loop
     float wheel_radius;  ///< 轮半径，单位 m
     ///< Wheel radius in m
     float max_speed;  ///< 最大速度，单位 m/s
     ///< Maximum speed in m/s
+    float s_k_offset;  ///< xhat 的零点读数，单位 m
+    ///< Zero-position reading of xhat in m
     float k_poly_coefficient[40][6];  ///< LQR 增益矩阵 40 个元素的拟合系数
     ///< Fitting coefficients of the 40 elements of the LQR gain matrix
   };
@@ -199,13 +225,15 @@ class Wheelleg
    *                   Left wheel motor.
    * @param wheel_right 右轮电机。
    *                    Right wheel motor.
+   * @param tof_can ToF 测距模块所在的 CAN 总线（标准帧 0x600，DLC 6）。
+   *                CAN bus of the ToF rangefinder (standard frame 0x600, DLC 6).
    * @param param 构造参数。
    *              Construction parameters.
    */
   Wheelleg(CMD& cmd, Referee& referee, SuperPower& superpower,
            LibXR::CAN& hip_leftfront_can, LibXR::CAN& hip_leftback_can,
            LibXR::CAN& hip_rightfront_can, LibXR::CAN& hip_rightback_can,
-           RMMotor& wheel_left, RMMotor& wheel_right,
+           RMMotor& wheel_left, RMMotor& wheel_right, LibXR::CAN& tof_can,
            const Param& param =
                {.task_stack_depth = 4096,
                 .vmc_left_param = {.leg_4 = 0.21f,
@@ -266,11 +294,18 @@ class Wheelleg
                                         .reverse = true,
                                         .can_id = 3},
                 .robot_param =
-                    {.mech_zero = {0.0f, 0.0f, 0.0f, 0.0f},
+                    {.mech_zero = {0.715420723f, -1.66995752f, -0.415906906f, 0.0f},
                      .static_l0 = {0.15f, 0.15f},
                      .static_f0 = {115.0f, 115.0f},
+                     .stretch_delta_l0 = 0.08f,
+                     .body_mass = 20.0f,
+                     .yaw_rate_scale = 1.0f,
+                     .yaw_angle_scale = 1.0f,
+                     .dtheta_scale = 1.0f,
+                     .theta_scale = 1.0f,
                      .wheel_radius = 0.06f,
                      .max_speed = 2.8f,
+                     .s_k_offset = 0.0f,
                      .k_poly_coefficient =
                          {{-2.4926f, -0.0085557f, -1.4237f, 3.7989f, -1.0144f, -0.45636f},
                           {-4.6042f, -0.102f, -2.2408f, 6.1744f, -2.2534f, -2.0711f},
@@ -334,6 +369,12 @@ class Wheelleg
     this->wheel_motor_.at(0) = &wheel_left;
     this->wheel_motor_.at(1) = &wheel_right;
 
+    // ToF 测距模块 CAN 总线注册回调
+    tof_can_ = &tof_can;
+    tof_rx_cb_ = LibXR::CAN::Callback::Create(OnTofRxStatic, this);
+    tof_can_->Register(tof_rx_cb_, LibXR::CAN::Type::STANDARD,
+                       LibXR::CAN::FilterMode::ID_RANGE, TOF_CAN_ID, TOF_CAN_ID);
+
     for (int i = 0; i < 4; i++)
     {
       dmmotor_cmd_[i].mode = Motor::ControlMode::MODE_MIT;
@@ -374,6 +415,7 @@ class Wheelleg
                             event_callback);
     event_handler_.Register(static_cast<uint32_t>(WheellegEvent::SET_MODE_RESET),
                             event_callback);
+    /* 注册跳跃模式切换事件。 */
     event_handler_.Register(static_cast<uint32_t>(WheellegEvent::SET_MODE_JUMP),
                             event_callback);
     thread_.Create(this, ThreadFunc, "WheellegThread", param.task_stack_depth,
@@ -397,9 +439,9 @@ class Wheelleg
   {
     LibXR::Topic::ASyncSubscriber<CMD::ChassisCMD> cmd_sub(
         wheelleg->chassis_cmd_topic_name_);
-    LibXR::Topic::ASyncSubscriber<Euler> eulr_sub("atomimu_eulr");
-    LibXR::Topic::ASyncSubscriber<Vector3> gyro_sub("atomimu_gyro");
-    LibXR::Topic::ASyncSubscriber<Vector3> accl_sub("atomimu_absaccl");
+    LibXR::Topic::ASyncSubscriber<AtomImuCan::Euler> eulr_sub("atomimu_eulr");
+    LibXR::Topic::ASyncSubscriber<AtomImuCan::Vector3> gyro_sub("atomimu_gyro");
+    LibXR::Topic::ASyncSubscriber<AtomImuCan::Vector3> accl_sub("atomimu_absaccl");
     LibXR::Topic::ASyncSubscriber<float> yaw_sub("yawmotor_angle");
 
     cmd_sub.StartWaiting();
@@ -418,17 +460,27 @@ class Wheelleg
       }
       if (eulr_sub.Available())
       {
-        wheelleg->eulr_ = eulr_sub.GetData();
+        const auto& eulr = eulr_sub.GetData();
+        /* 读取 Euler 时做零偏校正：
+         * LQR 使用的 pitch 反馈是 -eulr_.pit，因此原始 pitch 加 0.013 等价于
+         * 从 LQR 的 pitch 反馈中减去 0.013；roll 反馈直接使用，原始偏置为
+         * -0.015，故读取时减去它。 */
+        constexpr float PITCH_READ_OFFSET = 0.013f;
+        constexpr float ROLL_READ_OFFSET = -0.015f;
+        wheelleg->eulr_ = {eulr.pit + PITCH_READ_OFFSET,
+                          eulr.rol - ROLL_READ_OFFSET, eulr.yaw};
         eulr_sub.StartWaiting();
       }
       if (gyro_sub.Available())
       {
-        wheelleg->gyro_ = gyro_sub.GetData();
+        const auto& gyro = gyro_sub.GetData();
+        wheelleg->gyro_ = {gyro.y, gyro.x, gyro.z};
         gyro_sub.StartWaiting();
       }
       if (accl_sub.Available())
       {
-        wheelleg->accl_ = accl_sub.GetData();
+        const auto& accl = accl_sub.GetData();
+        wheelleg->accl_ = {accl.x, accl.y, accl.z};
         accl_sub.StartWaiting();
       }
       if (yaw_sub.Available())
@@ -457,7 +509,7 @@ class Wheelleg
     now_ = LibXR::Timebase::GetMicroseconds();
     dt_ = static_cast<float>(now_ - last_wakeup_) / 1000000.0f;
     last_wakeup_ = now_;
-
+    this->num++;
     /*电机update*/
     this->hip_motor_[0]->Update();
     this->hip_motor_[1]->Update();
@@ -505,32 +557,34 @@ class Wheelleg
 
     /* 右腿后关节角度 */
     leg_argum_[1].phi1_ =
-        RangeAnglePI(-(hip_motor_[3]->GetFeedback().abs_angle + 2.19448972f));
+        RangeAnglePI(-(hip_motor_[3]->GetFeedback().abs_angle - param_.mech_zero[3]));
     leg_argum_[1].omega1_ = -hip_motor_[3]->GetFeedback().omega;
 
-    /* 机体pitch计算 */
-    body_argum_.pit_ = RangeAnglePI(eulr_.pit);
-    /* 交龙极性 */
-    body_argum_.pit_ = -body_argum_.pit_;
+  /* 机体pitch计算；零偏已在读取 Euler 时校正。 */
+  const float pitch_before_zero = -RangeAnglePI(eulr_.pit);
+  body_argum_.pitch_before_zero = pitch_before_zero;
+  body_argum_.pit_ = pitch_before_zero;
     body_argum_.gyro_ = -gyro_.x;
     body_argum_.yaw_ = RangeAnglePI(body_argum_.yaw_);
 
-    /* 左右腿摆角与腿长计算 */
+    /* 恢复 AtomIMU 时，VMC 使用原俯仰坐标。 */
     /* 注意极性 */
     auto result0 = vmc_left_->VMCsolve(
         -leg_argum_[0].phi1_, -leg_argum_[0].phi4_, -body_argum_.pit_, body_argum_.gyro_,
         -leg_argum_[0].omega1_, -leg_argum_[0].omega4_, dt_);
     leg_argum_[0].l0 = std::get<0>(result0);
     leg_argum_[0].d_l0 = std::get<1>(result0);
-    leg_argum_[0].theta = RangeAnglePI(-std::get<2>(result0));
+    leg_argum_[0].theta_before_zero = RangeAnglePI(-std::get<2>(result0));
+    leg_argum_[0].theta = leg_argum_[0].theta_before_zero;
     leg_argum_[0].d_theta = -std::get<3>(result0);
 
     auto result1 = vmc_right_->VMCsolve(
-        -leg_argum_[1].phi1_, -leg_argum_[1].phi4_, -body_argum_.pit_, body_argum_.gyro_,
-        -leg_argum_[1].omega1_, -leg_argum_[1].omega4_, dt_);
+        -leg_argum_[1].phi1_, -leg_argum_[1].phi4_, -body_argum_.pit_,
+        body_argum_.gyro_, -leg_argum_[1].omega1_, -leg_argum_[1].omega4_, dt_);
     leg_argum_[1].l0 = std::get<0>(result1);
     leg_argum_[1].d_l0 = std::get<1>(result1);
-    leg_argum_[1].theta = RangeAnglePI(-std::get<2>(result1));
+    leg_argum_[1].theta_before_zero = RangeAnglePI(-std::get<2>(result1));
+    leg_argum_[1].theta = leg_argum_[1].theta_before_zero;
     leg_argum_[1].d_theta = -std::get<3>(result1);
 
     /*弹簧推力计算*/
@@ -540,67 +594,68 @@ class Wheelleg
     /* 位移与速度计算 */
     /* 轮子转速近似于编码器速度 由此推测机体速度 */
 
-    /* 腿摆动导致速度的变化 */
-    float leg_xdot_0 =
-        leg_argum_[0].l0 * leg_argum_[0].d_theta * cosf(leg_argum_[0].theta) +
-        leg_argum_[0].d_l0 * sinf(leg_argum_[0].theta);
-    float leg_xdot_1 =
-        leg_argum_[1].l0 * leg_argum_[1].d_theta * cosf(leg_argum_[1].theta) +
-        leg_argum_[1].d_l0 * sinf(leg_argum_[1].theta);
+    /* 腿摆动引起的前后速度 */
+    const float LEFT_LEG_X_DOT =
+        leg_argum_[0].l0 * leg_argum_[0].d_theta *
+            cosf(leg_argum_[0].theta_before_zero) +
+        leg_argum_[0].d_l0 * sinf(leg_argum_[0].theta_before_zero);
+    const float RIGHT_LEG_X_DOT =
+        leg_argum_[1].l0 * leg_argum_[1].d_theta *
+            cosf(leg_argum_[1].theta_before_zero) +
+        leg_argum_[1].d_l0 * sinf(leg_argum_[1].theta_before_zero);
     /*注意减速比 两者均向前+*/
-    /*左侧轮速*/
+    /* 左侧轮 */
     leg_argum_[0].single_x_dot =
         -wheel_motor_[0]->GetFeedback().omega / 15.765f * param_.wheel_radius;
-    /*右侧轮速*/
+    /* 右侧轮 */
     leg_argum_[1].single_x_dot =
         wheel_motor_[1]->GetFeedback().omega / 15.765f * param_.wheel_radius;
-    /* 平均速度估计 */
-    body_argum_.x_dot =
-        (leg_argum_[0].single_x_dot + leg_argum_[1].single_x_dot) / 2.0f - 3.14e-07f;
+    const float WHEEL_SPEED =
+        (leg_argum_[0].single_x_dot + leg_argum_[1].single_x_dot) / 2.0f;
+    body_argum_.x_dot = WHEEL_SPEED - 3.14e-07f;
+    /* AtomIMU 实测安装：+x 朝后、+y 朝右、+z 朝上；车体前进加速度为 -x。 */
+    const float forward_acc = -accl_.x * GRAVITY;
 
-    /* 机体角速度 俯视逆时针旋转为正 */
-    body_argum_.wz = (-(leg_argum_[0].single_x_dot + leg_xdot_0) +
-                      (leg_argum_[1].single_x_dot + leg_xdot_1)) /
-                     0.46f;
+    /* 用当前底盘的 435 mm 轮距推算偏航角速度 */
+    body_argum_.wz = ((leg_argum_[1].single_x_dot + RIGHT_LEG_X_DOT) -
+                      (leg_argum_[0].single_x_dot + LEFT_LEG_X_DOT)) /
+                     0.435f;
 
-    /*避免陀螺仪上电尖峰加速度*/
-    if (now_ > 1000000 and (current_mode_ == STAND or current_mode_ == JUMP))
+    const bool INTEGRATE_POSITION = current_mode_ == STAND or current_mode_ == JUMP;
+    /* 保留上电首秒直接使用轮速的原行为。 */
+    if (now_ <= 1000000)
     {
-      /*调用自适应滤波*/
-      body_argum_.x_dot_hat =
-          AdaptFilter(body_argum_.wz, gyro_.z,
-                      (body_argum_.x_dot + (leg_xdot_0 + leg_xdot_1) / 2.0f),
-                      accl_.y * GRAVITY + fabsf(gyro_.z) * fabsf(gyro_.z) * 0.25f, dt_) -
-          (leg_xdot_0 + leg_xdot_1) / 2.0f;
+      body_argum_.x_dot_hat = WHEEL_SPEED;
       body_argum_.xhat += body_argum_.x_dot_hat * dt_;
     }
-    else if (now_ <= 1000000)
+    else if (INTEGRATE_POSITION or current_mode_ == ROTOR)
     {
+      const float LEG_X_DOT = (LEFT_LEG_X_DOT + RIGHT_LEG_X_DOT) / 2.0f;
       body_argum_.x_dot_hat =
-          (leg_argum_[0].single_x_dot + leg_argum_[1].single_x_dot) / 2.0f;
-      body_argum_.xhat += body_argum_.x_dot_hat * dt_;
-    }
-    else if (current_mode_ == ROTOR)
-    {
-      body_argum_.x_dot_hat =
-          AdaptFilter(body_argum_.wz, gyro_.z,
-                      (body_argum_.x_dot + (leg_xdot_0 + leg_xdot_1) / 2.0f),
-                      (accl_.y * GRAVITY + fabsf(gyro_.z) * fabsf(gyro_.z) * 0.25f),
-                      dt_) -
-          (leg_xdot_0 + leg_xdot_1) / 2.0f;
+          AdaptFilter(body_argum_.wz, gyro_.z, body_argum_.x_dot + LEG_X_DOT,
+                      forward_acc + fabsf(gyro_.z) * fabsf(gyro_.z) * 0.25f, dt_) -
+          LEG_X_DOT;
+      if (INTEGRATE_POSITION)
+      {
+        body_argum_.xhat += body_argum_.x_dot_hat * dt_;
+      }
     }
 
-    /* 使用陀螺仪预测速度 */
+    /* 用偏航角速度和去重力后的前向加速度预测左右轮速度。 */
     leg_argum_[0].x_dot_pred =
-        body_argum_.x_dot_hat - this->gyro_.z * 0.23f + accl_.y * dt_ * GRAVITY;
+        body_argum_.x_dot_hat - this->gyro_.z * 0.2175f + forward_acc * dt_;
     leg_argum_[1].x_dot_pred =
-        body_argum_.x_dot_hat + this->gyro_.z * 0.23f + accl_.y * dt_ * GRAVITY;
+        body_argum_.x_dot_hat + this->gyro_.z * 0.2175f + forward_acc * dt_;
 
+    /* 功率限制已注释：不再用 limit_power / 超级电容能量限制底盘速度。
+     * 速度只由腿长曲线和 max_speed 决定。恢复时删掉 #if 0 与 #endif。 */
+#if 0
     body_argum_.limit_power = 50;
     if (body_argum_.limit_power == 0 or body_argum_.limit_power >= 500)
     {
       body_argum_.limit_power = 50;
     }
+#endif
 
     /* 速度限制 设腿长最长时速度约1m/s 腿长0.15时最大速度约2.6
      * 由交龙第一视角得出(根据自家超电)*/
@@ -609,8 +664,12 @@ class Wheelleg
         std::clamp(0.5f / (leg_argum_[0].l0 + leg_argum_[1].l0 + 0.2f) + 1.45f, 0.5f,
                    param_.max_speed);
 
+    /* 超级电容能量只保留给遥测/UI 显示，不再参与限速。 */
     body_argum_.cap_energy = GetCapEnergy();
 
+    /* 功率限制已注释：不再按能量插值压低速度上限。
+     * 恢复时删掉 #if 0 与 #endif。*/
+#if 0
     // 根据能量线性插值调整速度
     float min_speed = 0.14f * sqrtf(body_argum_.limit_power);
     float max_speed_limit = param_.max_speed;
@@ -626,15 +685,19 @@ class Wheelleg
       float speed_limit = min_speed + (max_speed_limit - min_speed) * energy_ratio;
       body_argum_.expspeed = std::min(body_argum_.expspeed, speed_limit);
     }
+#endif
 
-    if (chassis_cmd_.self_define == CMD::ChasStat::BOOST and
-        body_argum_.cap_energy > 0.4f)
+    /* BOOST 不再受电容能量门控（原本要求 cap_energy > 0.4 才 +15%）。 */
+    if (chassis_cmd_.self_define == CMD::ChasStat::BOOST)
     {
       body_argum_.expspeed *= 1.15f;
     }
 
-    float L0_feedforward_left = 140.0f * leg_argum_[0].l0 + 112.0f;
-    float L0_feedforward_right = 140.0f * leg_argum_[1].l0 + 112.0f;
+    float gravity_ff = 0.5f * param_.body_mass * GRAVITY;
+    float L0_feedforward_left =
+        gravity_ff + 90.0f * (leg_argum_[0].l0 - param_.static_l0[0]);
+    float L0_feedforward_right =
+        gravity_ff + 90.0f * (leg_argum_[1].l0 - param_.static_l0[1]);
     /* 非线性控制率防止撞限位检测成离地 */
     if (!body_argum_.stair_ready_flag)
     {
@@ -663,13 +726,54 @@ class Wheelleg
   }
 
   /**
-   * @brief 按当前模式计算目标位移、LQR 输出、腿长控制量与各电机输出。
-   *        Compute the target displacement, the LQR output, the leg-length control and
+   * @brief 按当前模式计算目标速度、LQR 输出、腿长控制量与各电机输出。
+   *        Compute the target speed, the LQR output, the leg-length control and
    *        the motor outputs for the current mode.
    */
   void Calculate()
   {
-    /* 计算目标位移量 */
+    bool stair_phase1_to_stand = false;
+    leglength_pid_out_left_ = 0.0f;
+    leglength_pid_out_right_ = 0.0f;
+    /* theta-l0-表格.xlsx 线性拟合：theta = -0.59740395 * l0 + 0.23092727。 */
+    const float leg_x = (leg_argum_[0].l0 + leg_argum_[1].l0) / 2.0f;
+    body_argum_.s_k_offset = param_.s_k_offset;
+    body_argum_.theta_k_offset_ = -0.59740395f * leg_x + 0.23092727f;
+  /* 绝对水平：pitch 目标固定 0，不再随腿长变化。 */
+  body_argum_.pit_k_offset_ = 0.0f;
+
+    /*
+     * 上台阶阶段二（stair_phase == 1）直接接入正常 LQR 分支。
+     * STAIR 阶段 0 把 delta_l0 当作绝对腿长（0.12 m），而 LQR 分支把它当作相对
+     * static_l0 的偏移，因此先换算成偏移量，保持腿长目标仍为 0.12 m。
+     * 同时保留原阶段二把 target_theta 摆到 0 的过程，并把该目标作为 LQR 的 theta 零点。
+     */
+    if (current_mode_ == STAIR and body_argum_.stair_phase == 1)
+    {
+      leg_argum_[0].delta_l0 = 0.12f - param_.static_l0[0];
+      leg_argum_[1].delta_l0 = 0.12f - param_.static_l0[1];
+      leg_argum_[0].target_delta_l0 = leg_argum_[0].delta_l0;
+      leg_argum_[1].target_delta_l0 = leg_argum_[1].delta_l0;
+
+      leg_argum_[0].target_theta =
+          RampTowards(leg_argum_[0].target_theta, 0.0f, 0.01f);
+      leg_argum_[1].target_theta =
+          RampTowards(leg_argum_[1].target_theta, 0.0f, 0.01f);
+      body_argum_.theta_k_offset_ =
+          0.5f * (leg_argum_[0].target_theta + leg_argum_[1].target_theta);
+
+      if (fabsf(leg_argum_[0].target_theta) < 0.015f and
+          fabsf(leg_argum_[1].target_theta) < 0.015f)
+      {
+        stair_phase1_to_stand = true;
+      }
+    }
+
+    constexpr float stick_deadband = 0.05f;
+    const bool stick_centered = fabsf(chassis_cmd_.x) < stick_deadband &&
+                                fabsf(chassis_cmd_.y) < stick_deadband;
+
+    /* 计算目标速度 */
     switch (current_mode_)
     {
       case RELAX:
@@ -679,37 +783,38 @@ class Wheelleg
         /*速度规划*/
         /* 命令应该控加速度而不是速度? */
         /* 平移速度计算 */
-        /* 0.002为最大加速度 即500hz*0.002 梯度式递增减 */
         body_argum_.target_yaw = 0.0f;
         body_argum_.target_yaw_dot = RampTowards(body_argum_.target_yaw_dot, 0.0f, 0.05f);
-        if (fabsf(chassis_cmd_.x) > 0.05f)
+        if (fabsf(chassis_cmd_.x) > stick_deadband)
         {
           body_argum_.target_yaw = atan2f(chassis_cmd_.y, chassis_cmd_.x) - 1.571f;
-          body_argum_.target_x = 0.0f;
-          body_argum_.xhat = 0.0f;
         }
-
         body_argum_.target_yaw = RangeAnglePI(body_argum_.target_yaw);
-        if (fabsf(chassis_cmd_.y) > 0.05f)
+
+        if (!stick_centered)
         {
-          body_argum_.target_x = 0.0f;
           body_argum_.xhat = 0.0f;
         }
 
-        body_argum_.target_dot_x = RampTowards(
-            body_argum_.target_dot_x,
-            (fabsf(chassis_cmd_.x) / 2.5f + chassis_cmd_.y) *
-                cosf(body_argum_.target_yaw + body_argum_.yaw_) * body_argum_.expspeed,
-            0.005f);
-        body_argum_.target_dot_x = std::clamp(
-            body_argum_.target_dot_x, -body_argum_.expspeed + fabsf(gyro_.z * 0.23f),
-            body_argum_.expspeed - fabsf(gyro_.z * 0.23f));
+        float target_speed = (fabsf(chassis_cmd_.x) / 2.5f + chassis_cmd_.y) *
+                             cosf(body_argum_.target_yaw + body_argum_.yaw_) *
+                             body_argum_.expspeed;
+        if (current_mode_ == STAND && stick_centered)
+        {
+          target_speed = 0.0f;
+        }
+        body_argum_.target_dot_x = target_speed;
+        const float TRANSLATION_LIMIT =
+            std::max(0.0f, body_argum_.expspeed - fabsf(gyro_.z * 0.2175f));
+        body_argum_.target_dot_x =
+            std::clamp(body_argum_.target_dot_x, -TRANSLATION_LIMIT, TRANSLATION_LIMIT);
 
         break;
       }
+      /* 小陀螺（ROTOR）的速度规划 */
       case ROTOR:
+      {
         // TODO:旋转时直线速度规划
-        body_argum_.target_x = 0.0f;
         if (fabsf(chassis_cmd_.y) > 0.05f or fabsf(chassis_cmd_.x) > 0.05f)
         {
           body_argum_.xhat = 0.0f;
@@ -737,10 +842,10 @@ class Wheelleg
         }
         body_argum_.target_yaw = 0.0f;
         break;
+      }
       case RESET:
       case STAIR:
         body_argum_.target_dot_x = 0.0f;
-        body_argum_.target_x = 0.0f;
         body_argum_.xhat = 0.0f;
         break;
       default:
@@ -750,39 +855,59 @@ class Wheelleg
     /* 实际支持力计算 */
     leg_argum_[0].fn = vmc_left_->GndDetector(
         hip_motor_[0]->GetFeedback().torque, hip_motor_[1]->GetFeedback().torque,
-        accl_.z * GRAVITY, leg_argum_[0].theta, leg_argum_[0].d_theta, this->dt_);
+        leg_argum_[0].theta_before_zero, dt_);
 
     leg_argum_[1].fn = vmc_right_->GndDetector(
         hip_motor_[3]->GetFeedback().torque, hip_motor_[2]->GetFeedback().torque,
-        accl_.z * GRAVITY, leg_argum_[1].theta, leg_argum_[1].d_theta, this->dt_);
-    leg_argum_[0].onground_flag_ = true;
-    leg_argum_[1].onground_flag_ = true;
-    /*离地检测处理*/
-    if (((leg_argum_[0].fn < 40.0f) and (leg_argum_[1].fn < 40.0f)))
+        leg_argum_[1].theta_before_zero, dt_);
+    /* 左右腿独立离地检测，计数达到 5 时离地，回到 0 时接地。 */
+    for (auto& leg : leg_argum_)
     {
-      this->body_argum_.flytime_ += 1.0f;
-      if (this->body_argum_.flytime_ > 4.0f)
+      if (leg.fn < 40.0f)
       {
-        leg_argum_[0].onground_flag_ = false;
-        leg_argum_[1].onground_flag_ = false;
-        this->body_argum_.flytime_ = 5.0f;
-        this->body_argum_.xhat = 0.0f;
-        this->body_argum_.target_x = 0.0f;
+        if (leg.airborne_count_ < 5)
+        {
+          ++leg.airborne_count_;
+        }
       }
-    }
-    else
-    {
-      this->body_argum_.flytime_ -= 1.0f;
-      if (this->body_argum_.flytime_ < 1.0f)
+      else if (leg.airborne_count_ > 0)
       {
-        leg_argum_[0].onground_flag_ = true;
-        leg_argum_[1].onground_flag_ = true;
-        this->body_argum_.flytime_ = 0.0f;
+        --leg.airborne_count_;
+      }
+
+      if (leg.airborne_count_ == 5)
+      {
+        leg.onground_flag_ = false;
+      }
+      else if (leg.airborne_count_ == 0)
+      {
+        leg.onground_flag_ = true;
       }
     }
 
+    const bool on_ground = leg_argum_[0].onground_flag_ || leg_argum_[1].onground_flag_;
+    if (!on_ground)
+    {
+      body_argum_.xhat = 0.0f;
+    }
+
+    // 原写法：target_x = s_k_offset。现在从 xhat 反馈中扣除零点，保留原标定方向。
+    body_argum_.target_x = 0.0f;
+    const float xhat_feedback = body_argum_.xhat - body_argum_.s_k_offset;
+    const float position_error = body_argum_.target_x - xhat_feedback;
+    if (current_mode_ != STAND || !stick_centered)
+    {
+      position_feedback_enabled_ = false;
+    }
+    else
+    {
+      position_feedback_enabled_ = true;
+    }
+    const float position_error_for_lqr = position_feedback_enabled_ ? position_error : 0.0f;
+
     if (current_mode_ == RELAX || current_mode_ == ROTOR || current_mode_ == STAND ||
-        current_mode_ == JUMP)
+        current_mode_ == JUMP ||
+        (current_mode_ == STAIR and body_argum_.stair_phase == 1))
     {
       /* 处理k矩阵 */
       for (int i = 0; i < 40; i++)
@@ -790,9 +915,44 @@ class Wheelleg
         body_argum_.lqr_k[i] = vmc_left_->Lqr2KCalc(
             &this->param_.k_poly_coefficient[i][0], leg_argum_[0].l0, leg_argum_[1].l0);
       }
-      float s_limit_k = 1.0f;
-      float yaw_limit_k = 3.14f * 1.1f / ((leg_argum_[0].l0 + leg_argum_[1].l0) / 0.3f);
+      /* 腿角速度（dθ）反馈增益缩放：16 Hz 自激主要由 k5/k7 这一路放大，这里可单独压 */
+      if (param_.dtheta_scale != 1.0f)
+      {
+        body_argum_.lqr_k[5] *= param_.dtheta_scale;
+        body_argum_.lqr_k[7] *= param_.dtheta_scale;
+        body_argum_.lqr_k[15] *= param_.dtheta_scale;
+        body_argum_.lqr_k[17] *= param_.dtheta_scale;
+        body_argum_.lqr_k[25] *= param_.dtheta_scale;
+        body_argum_.lqr_k[27] *= param_.dtheta_scale;
+        body_argum_.lqr_k[35] *= param_.dtheta_scale;
+        body_argum_.lqr_k[37] *= param_.dtheta_scale;
+      }
+      /* 腿角（theta）反馈增益缩放：新 K 的 k4/k6 约为 10/14 原版的 5 倍，若出现低频前后摆可整体压 */
+      if (param_.theta_scale != 1.0f)
+      {
+        body_argum_.lqr_k[4] *= param_.theta_scale;
+        body_argum_.lqr_k[6] *= param_.theta_scale;
+        body_argum_.lqr_k[14] *= param_.theta_scale;
+        body_argum_.lqr_k[16] *= param_.theta_scale;
+        body_argum_.lqr_k[24] *= param_.theta_scale;
+        body_argum_.lqr_k[26] *= param_.theta_scale;
+        body_argum_.lqr_k[34] *= param_.theta_scale;
+        body_argum_.lqr_k[36] *= param_.theta_scale;
+      }
+      /* yaw 角反馈增益缩放：新 K 的 k2 列约为 10/14 原版的 60 倍，9 Hz 自激由它主导，
+        * 只降刚度、不动 k3 角速度阻尼 */
+      if (param_.yaw_angle_scale != 1.0f)
+      {
+        body_argum_.lqr_k[2] *= param_.yaw_angle_scale;
+        body_argum_.lqr_k[12] *= param_.yaw_angle_scale;
+        body_argum_.lqr_k[22] *= param_.yaw_angle_scale;
+        body_argum_.lqr_k[32] *= param_.yaw_angle_scale;
+      }
+      float s_limit_k =0.75f;
+      float yaw_limit_k = 1000000;
+      //3.14f * 1.1f / ((leg_argum_[0].l0 + leg_argum_[1].l0) / 0.3f);
 
+      /* 小陀螺（ROTOR）的偏航增益覆盖：清零 yaw 角度增益、放宽偏航限幅 */
       if (current_mode_ == ROTOR)
       {
         body_argum_.lqr_k[2] = 0.0f;
@@ -819,71 +979,72 @@ class Wheelleg
         }
       }
 
-      /* 处理平衡点 应该与腿长和弹舱剩余弹量做拟合 */
-      float leg_x = ((leg_argum_[0].l0 + leg_argum_[1].l0) / 2.0f);
-      body_argum_.s_k_offset = 0.0f;
-      body_argum_.theta_k_offset_ = -0.31476241584544784 * leg_x + 0.21558012163788323;
-      /*补偿偏心离心加速度对于pitch的力矩 w^2*r*M*lc 依据质心上下调整正负*/
-      body_argum_.pit_k_offset_ =
-          -fabsf(gyro_.z) * fabsf(gyro_.z) * 0.004f * 13.f * 0.006f + 0.028f;
 
       /*超出输出时削减移动项*/
       /* K增益计算 */
       if (leg_argum_[0].onground_flag_)
       {
         /*------------------------- 左轮 -----------------------*/
-        /*位移输出*/
+        /* 位移与速度反馈输出 */
         leg_argum_[0].tw_s_lim =
-            std::clamp(body_argum_.lqr_k[0] * (-body_argum_.xhat + body_argum_.target_x +
-                                               body_argum_.s_k_offset) +
+            std::clamp(body_argum_.lqr_k[0] * position_error_for_lqr +
                            body_argum_.lqr_k[1] *
-                               (-body_argum_.x_dot_hat + body_argum_.target_dot_x),
+                               (body_argum_.target_dot_x - body_argum_.x_dot_hat),
                        -fabsf(body_argum_.lqr_k[1] * param_.max_speed * s_limit_k),
                        fabsf(body_argum_.lqr_k[1] * param_.max_speed * s_limit_k));
         /*yaw输出*/
         leg_argum_[0].tw_yaw_lim = std::clamp(
             (body_argum_.lqr_k[2] * (body_argum_.yaw_ + body_argum_.target_yaw) +
-             body_argum_.lqr_k[3] * (-gyro_.z + body_argum_.target_yaw_dot)),
+             body_argum_.lqr_k[3] * (-param_.yaw_rate_scale * gyro_.z + body_argum_.target_yaw_dot)),
             -fabsf(body_argum_.lqr_k[3]) * yaw_limit_k,
             fabsf(body_argum_.lqr_k[3]) * yaw_limit_k);
-        /*lqr总输出*/
         leg_argum_[0].tw =
             (leg_argum_[0].tw_s_lim + leg_argum_[0].tw_yaw_lim +
              body_argum_.lqr_k[4] * (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[5] * (-leg_argum_[0].d_theta + 0.0f) +
+             body_argum_.lqr_k[5] * (-leg_argum_[0].d_theta) +
              body_argum_.lqr_k[6] * (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[7] * (-leg_argum_[1].d_theta + 0.0f) +
+             body_argum_.lqr_k[7] * (-leg_argum_[1].d_theta) +
              body_argum_.lqr_k[8] * (-body_argum_.pit_ + body_argum_.pit_k_offset_) +
-             body_argum_.lqr_k[9] * (-body_argum_.gyro_ + 0.0f));
-        /*防打滑力矩*/
-        leg_argum_[0].tw_adapt = 0.2f *
-                                 (leg_argum_[0].x_dot_pred - leg_argum_[0].single_x_dot) /
+             body_argum_.lqr_k[9] * (-body_argum_.gyro_));
+        /* 调试分项：Ozone 只有 6 个通道，这里把左轮力矩拆成 5 项 + 总输出 */
+        leg_argum_[0].tw_dbg_[0] = leg_argum_[0].tw_s_lim;
+        leg_argum_[0].tw_dbg_[1] = leg_argum_[0].tw_yaw_lim;
+        leg_argum_[0].tw_dbg_[2] =
+            body_argum_.lqr_k[4] * (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
+            body_argum_.lqr_k[6] * (-leg_argum_[1].theta + body_argum_.theta_k_offset_);
+        leg_argum_[0].tw_dbg_[3] =
+            body_argum_.lqr_k[5] * (-leg_argum_[0].d_theta) +
+            body_argum_.lqr_k[7] * (-leg_argum_[1].d_theta);
+        leg_argum_[0].tw_dbg_[4] =
+            body_argum_.lqr_k[8] * (-body_argum_.pit_ + body_argum_.pit_k_offset_) +
+            body_argum_.lqr_k[9] * (-body_argum_.gyro_ + 0.0f);
+        leg_argum_[0].tw_dbg_[5] = leg_argum_[0].tw;
+        /* left wheel anti-slip: old formula 0.2*(pred-single)/R */
+        leg_argum_[0].tw_adapt = 0.2f * (leg_argum_[0].x_dot_pred - leg_argum_[0].single_x_dot) /
                                  param_.wheel_radius;
-
         /*------------------------- 左腿 -----------------------*/
-        /*位移输出*/
+        /* 位移与速度反馈输出 */
         leg_argum_[0].tp_s_lim =
-            std::clamp(body_argum_.lqr_k[20] * (-body_argum_.xhat + body_argum_.target_x +
-                                                body_argum_.s_k_offset) +
+            std::clamp(body_argum_.lqr_k[20] * position_error_for_lqr +
                            body_argum_.lqr_k[21] *
-                               (-body_argum_.x_dot_hat + body_argum_.target_dot_x),
+                               (body_argum_.target_dot_x - body_argum_.x_dot_hat),
                        -fabsf(body_argum_.lqr_k[21] * param_.max_speed * s_limit_k),
                        fabsf(body_argum_.lqr_k[21] * param_.max_speed * s_limit_k));
         /*yaw输出*/
         leg_argum_[0].tp_yaw_lim = std::clamp(
             (body_argum_.lqr_k[22] * (body_argum_.yaw_ + body_argum_.target_yaw) +
-             body_argum_.lqr_k[23] * (-gyro_.z + body_argum_.target_yaw_dot)),
+             body_argum_.lqr_k[23] * (-param_.yaw_rate_scale * gyro_.z + body_argum_.target_yaw_dot)),
             -fabsf(body_argum_.lqr_k[23]) * yaw_limit_k,
             fabsf(body_argum_.lqr_k[23]) * yaw_limit_k);
-        /*lqr总输出*/
+        /* lqr总输出 */
         leg_argum_[0].tp =
             (leg_argum_[0].tp_s_lim + leg_argum_[0].tp_yaw_lim +
              body_argum_.lqr_k[24] *
                  (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[25] * (-leg_argum_[0].d_theta + 0.0f) +
+             body_argum_.lqr_k[25] * (-leg_argum_[0].d_theta) +
              body_argum_.lqr_k[26] *
                  (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[27] * (-leg_argum_[1].d_theta + 0.0f) +
+             body_argum_.lqr_k[27] * (-leg_argum_[1].d_theta) +
              body_argum_.lqr_k[28] * (-body_argum_.pit_ + body_argum_.pit_k_offset_) +
              body_argum_.lqr_k[29] * (-body_argum_.gyro_ + 0.0f));
       }
@@ -894,69 +1055,77 @@ class Wheelleg
         leg_argum_[0].tp =
             (body_argum_.lqr_k[24] *
                  (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[25] * (-leg_argum_[0].d_theta + 0.0f) +
+             body_argum_.lqr_k[25] * (-leg_argum_[0].d_theta) +
              body_argum_.lqr_k[26] *
                  (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[27] * (-leg_argum_[1].d_theta + 0.0f));
+             body_argum_.lqr_k[27] * (-leg_argum_[1].d_theta));
       }
 
       if (leg_argum_[1].onground_flag_)
       {
         /*------------------------- 右轮 -----------------------*/
-        /*位移输出*/
+        /* 位移与速度反馈输出 */
         leg_argum_[1].tw_s_lim =
-            std::clamp(body_argum_.lqr_k[10] * (-body_argum_.xhat + body_argum_.target_x +
-                                                body_argum_.s_k_offset) +
+            std::clamp(body_argum_.lqr_k[10] * position_error_for_lqr +
                            body_argum_.lqr_k[11] *
-                               (-body_argum_.x_dot_hat + body_argum_.target_dot_x),
+                               (body_argum_.target_dot_x - body_argum_.x_dot_hat),
                        -fabsf(body_argum_.lqr_k[11] * param_.max_speed * s_limit_k),
                        fabsf(body_argum_.lqr_k[11] * param_.max_speed * s_limit_k));
         /*yaw输出*/
         leg_argum_[1].tw_yaw_lim = std::clamp(
             (body_argum_.lqr_k[12] * (body_argum_.yaw_ + body_argum_.target_yaw) +
-             body_argum_.lqr_k[13] * (-gyro_.z + body_argum_.target_yaw_dot)),
+             body_argum_.lqr_k[13] * (-param_.yaw_rate_scale * gyro_.z + body_argum_.target_yaw_dot)),
             -fabsf(body_argum_.lqr_k[13]) * yaw_limit_k,
             fabsf(body_argum_.lqr_k[13]) * yaw_limit_k);
-        /*lqr总输出*/
         leg_argum_[1].tw =
             (leg_argum_[1].tw_s_lim + leg_argum_[1].tw_yaw_lim +
              body_argum_.lqr_k[14] *
                  (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[15] * (-leg_argum_[0].d_theta + 0.0f) +
+             body_argum_.lqr_k[15] * (-leg_argum_[0].d_theta) +
              body_argum_.lqr_k[16] *
                  (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[17] * (-leg_argum_[1].d_theta + 0.0f) +
+             body_argum_.lqr_k[17] * (-leg_argum_[1].d_theta) +
              body_argum_.lqr_k[18] * (-body_argum_.pit_ + body_argum_.pit_k_offset_) +
-             body_argum_.lqr_k[19] * (-body_argum_.gyro_ + 0.0f));
-        /*防打滑力矩*/
-        leg_argum_[1].tw_adapt = 0.2f *
-                                 (leg_argum_[1].x_dot_pred - leg_argum_[1].single_x_dot) /
+             body_argum_.lqr_k[19] * (-body_argum_.gyro_));
+        /* 调试分项：右轮同样拆成 5 项 + 总输出 */
+        leg_argum_[1].tw_dbg_[0] = leg_argum_[1].tw_s_lim;
+        leg_argum_[1].tw_dbg_[1] = leg_argum_[1].tw_yaw_lim;
+        leg_argum_[1].tw_dbg_[2] =
+            body_argum_.lqr_k[14] * (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
+            body_argum_.lqr_k[16] * (-leg_argum_[1].theta + body_argum_.theta_k_offset_);
+        leg_argum_[1].tw_dbg_[3] =
+            body_argum_.lqr_k[15] * (-leg_argum_[0].d_theta) +
+            body_argum_.lqr_k[17] * (-leg_argum_[1].d_theta);
+        leg_argum_[1].tw_dbg_[4] =
+            body_argum_.lqr_k[18] * (-body_argum_.pit_ + body_argum_.pit_k_offset_) +
+            body_argum_.lqr_k[19] * (-body_argum_.gyro_ + 0.0f);
+        leg_argum_[1].tw_dbg_[5] = leg_argum_[1].tw;
+        /* left wheel anti-slip: old formula 0.2*(pred-single)/R */
+        leg_argum_[1].tw_adapt = 0.2f * (leg_argum_[1].x_dot_pred - leg_argum_[1].single_x_dot) /
                                  param_.wheel_radius;
-
         /*------------------------- 右腿 -----------------------*/
-        /*位移输出*/
+        /* 位移与速度反馈输出 */
         leg_argum_[1].tp_s_lim =
-            std::clamp(body_argum_.lqr_k[30] * (-body_argum_.xhat + body_argum_.target_x +
-                                                body_argum_.s_k_offset) +
+            std::clamp(body_argum_.lqr_k[30] * position_error_for_lqr +
                            body_argum_.lqr_k[31] *
-                               (-body_argum_.x_dot_hat + body_argum_.target_dot_x),
+                               (body_argum_.target_dot_x - body_argum_.x_dot_hat),
                        -fabsf(body_argum_.lqr_k[31] * param_.max_speed * s_limit_k),
                        fabsf(body_argum_.lqr_k[31] * param_.max_speed * s_limit_k));
         /*yaw输出*/
         leg_argum_[1].tp_yaw_lim = std::clamp(
             (body_argum_.lqr_k[32] * (body_argum_.yaw_ + body_argum_.target_yaw) +
-             body_argum_.lqr_k[33] * (-gyro_.z + body_argum_.target_yaw_dot)),
+             body_argum_.lqr_k[33] * (-param_.yaw_rate_scale * gyro_.z + body_argum_.target_yaw_dot)),
             -fabsf(body_argum_.lqr_k[33]) * yaw_limit_k,
             fabsf(body_argum_.lqr_k[33]) * yaw_limit_k);
-        /*lqr总输出*/
+        /* lqr总输出 */
         leg_argum_[1].tp =
             (leg_argum_[1].tp_s_lim + leg_argum_[1].tp_yaw_lim +
              body_argum_.lqr_k[34] *
                  (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[35] * (-leg_argum_[0].d_theta + 0.0f) +
+             body_argum_.lqr_k[35] * (-leg_argum_[0].d_theta) +
              body_argum_.lqr_k[36] *
                  (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[37] * (-leg_argum_[1].d_theta + 0.0f) +
+             body_argum_.lqr_k[37] * (-leg_argum_[1].d_theta) +
              body_argum_.lqr_k[38] * (-body_argum_.pit_ + body_argum_.pit_k_offset_) +
              body_argum_.lqr_k[39] * (-body_argum_.gyro_ + 0.0f));
       }
@@ -967,31 +1136,34 @@ class Wheelleg
         leg_argum_[1].tp =
             (body_argum_.lqr_k[34] *
                  (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[35] * (-leg_argum_[0].d_theta + 0.0f) +
+             body_argum_.lqr_k[35] * (-leg_argum_[0].d_theta) +
              body_argum_.lqr_k[36] *
                  (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-             body_argum_.lqr_k[37] * (-leg_argum_[1].d_theta + 0.0f));
+             body_argum_.lqr_k[37] * (-leg_argum_[1].d_theta));
       }
 
       /* 腿长控制逻辑 */
 
       if (chassis_cmd_.self_define == CMD::ChasStat::STRETCH)
       {
-        body_argum_.leg_change_time += 1;
-        /*用于飞坡 下台阶 走坡面*/
-        if (body_argum_.leg_change_time > 1)
+        constexpr uint16_t high_stretch_cycles = 201;  // 2 ms per control cycle
+        constexpr float high_stretch_l0 = 0.32f;       // Target leg length in m
+        if (body_argum_.leg_change_time < high_stretch_cycles)
         {
-          leg_argum_[0].target_delta_l0 = 0.08f;
-          leg_argum_[1].target_delta_l0 = 0.08f;
-          body_argum_.stair_ready_flag = false;
+          ++body_argum_.leg_change_time;
         }
-        /*用于上台阶*/
-        if (body_argum_.leg_change_time > 200)
+
+        if (body_argum_.leg_change_time >= high_stretch_cycles)
         {
-          leg_argum_[0].target_delta_l0 = 0.21f;
-          leg_argum_[1].target_delta_l0 = 0.21f;
-          body_argum_.leg_change_time = 1001;
+          leg_argum_[0].target_delta_l0 = high_stretch_l0 - param_.static_l0[0];
+          leg_argum_[1].target_delta_l0 = high_stretch_l0 - param_.static_l0[1];
           body_argum_.stair_ready_flag = true;
+        }
+        else if (body_argum_.leg_change_time > 1)
+        {
+          leg_argum_[0].target_delta_l0 = param_.stretch_delta_l0;
+          leg_argum_[1].target_delta_l0 = param_.stretch_delta_l0;
+          body_argum_.stair_ready_flag = false;
         }
       }
 
@@ -1004,8 +1176,8 @@ class Wheelleg
         body_argum_.stair_ready_flag = false;
       }
 
-      if (body_argum_.stair_ready_flag and leg_argum_[0].theta > 0.5f and
-          leg_argum_[1].theta > 0.5f and current_mode_ == STAND)
+      if (body_argum_.stair_ready_flag and leg_argum_[0].theta_before_zero > 0.5f and
+          leg_argum_[1].theta_before_zero > 0.5f and current_mode_ == STAND)
       {
         /* 上台阶处理 */
         body_argum_.leg_change_time = 0;
@@ -1022,7 +1194,7 @@ class Wheelleg
       leg_argum_[1].delta_l0 =
           std::clamp(leg_argum_[1].delta_l0, -0.06f, 0.4f - param_.static_l0[1]);
 
-      /* 侧向惯性力矩补偿=
+    /* 功率限制已注释：不再按能量插值压低速度上限。
        * (机体质量*0.5+腿质心高度系数*腿长*腿重)*前进平移速度*旋转角速度*腿长/两轮距离,
        * 注意角速度极性 */
       /* 单侧腿推力 =
@@ -1036,24 +1208,24 @@ class Wheelleg
 
       leg_argum_[0].f0 =
           leg_argum_[0].delta_f +
-          leglength_pid_left_.Calculate(leg_argum_[0].delta_l0 + param_.static_l0[0],
+          CalculateLegLengthPidLeft(leg_argum_[0].delta_l0 + param_.static_l0[0],
                                         leg_argum_[0].l0, leg_argum_[0].d_l0, dt_) -
-          gyro_.z * body_argum_.x_dot_hat * (leg_argum_[0].l0) / 0.23f *
+          gyro_.z * body_argum_.x_dot_hat * (leg_argum_[0].l0) / 0.2175f *
               (26.0f + 0.6f * 1.3f * (leg_argum_[0].l0 + param_.wheel_radius)) +
           body_argum_.roll_out;
 
       leg_argum_[1].f0 =
           leg_argum_[1].delta_f +
-          leglength_pid_right_.Calculate(leg_argum_[1].delta_l0 + param_.static_l0[1],
+          CalculateLegLengthPidRight(leg_argum_[1].delta_l0 + param_.static_l0[1],
                                          leg_argum_[1].l0, leg_argum_[1].d_l0, dt_) +
-          gyro_.z * body_argum_.x_dot_hat * (leg_argum_[1].l0) / 0.23f *
+          gyro_.z * body_argum_.x_dot_hat * (leg_argum_[1].l0) / 0.2175f *
               (26.0f + 0.6f * 1.3f * (leg_argum_[1].l0 + param_.wheel_radius)) -
           body_argum_.roll_out;
 
       leg_argum_[0].f0 = std::clamp(leg_argum_[0].f0, -200.0f, 270.0f);
       leg_argum_[1].f0 = std::clamp(leg_argum_[1].f0, -200.0f, 270.0f);
 
-      /*跳跃的支持力有别于其他模式的支持力*/
+      /* 跳跃的支持力有别于其他模式的支持力 */
       if (current_mode_ == JUMP)
       {
         for (int i = 0; i < 4; i++)
@@ -1066,17 +1238,17 @@ class Wheelleg
         if (body_argum_.jump_time < 150000) /*跳跃预备 收腿*/
         {
           leg_argum_[0].f0 = leg_argum_[0].delta_f +
-                             leglength_pid_left_.Calculate(0.12f, leg_argum_[0].l0,
+                             CalculateLegLengthPidLeft(0.12f, leg_argum_[0].l0,
                                                            leg_argum_[0].d_l0, dt_) -
                              gyro_.z * body_argum_.x_dot_hat * (leg_argum_[0].l0) /
-                                 0.23f * (8.0f + 0.5f * 0.7f * leg_argum_[0].l0) +
+                                 0.2175f * (8.0f + 0.5f * 0.7f * leg_argum_[0].l0) +
                              body_argum_.roll_out;
 
           leg_argum_[1].f0 = leg_argum_[1].delta_f +
-                             leglength_pid_right_.Calculate(0.12f, leg_argum_[1].l0,
+                             CalculateLegLengthPidRight(0.12f, leg_argum_[1].l0,
                                                             leg_argum_[1].d_l0, dt_) +
                              gyro_.z * body_argum_.x_dot_hat * (leg_argum_[1].l0) /
-                                 0.23f * (8.0f + 0.5f * 0.7f * leg_argum_[1].l0) -
+                                 0.2175f * (8.0f + 0.5f * 0.7f * leg_argum_[1].l0) -
                              body_argum_.roll_out;
         }
         else if (body_argum_.jump_time < 370000)
@@ -1111,40 +1283,40 @@ class Wheelleg
           leg_argum_[0].tp =
               2.0f * (body_argum_.lqr_k[24] *
                           (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-                      body_argum_.lqr_k[25] * (-leg_argum_[0].d_theta + 0.0f) +
+                      body_argum_.lqr_k[25] * (-leg_argum_[0].d_theta) +
                       body_argum_.lqr_k[26] *
                           (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-                      body_argum_.lqr_k[27] * (-leg_argum_[1].d_theta + 0.0f) +
-                      body_argum_.lqr_k[28] * (-body_argum_.pit_));
+                      body_argum_.lqr_k[27] * (-leg_argum_[1].d_theta) +
+                      body_argum_.lqr_k[28] * (-body_argum_.pitch_before_zero));
 
           leg_argum_[1].tp =
               2.0f * (body_argum_.lqr_k[34] *
                           (-leg_argum_[0].theta + body_argum_.theta_k_offset_) +
-                      body_argum_.lqr_k[35] * (-leg_argum_[0].d_theta + 0.0f) +
+                      body_argum_.lqr_k[35] * (-leg_argum_[0].d_theta) +
                       body_argum_.lqr_k[36] *
                           (-leg_argum_[1].theta + body_argum_.theta_k_offset_) +
-                      body_argum_.lqr_k[37] * (-leg_argum_[1].d_theta + 0.0f) +
-                      body_argum_.lqr_k[38] * (-body_argum_.pit_));
+                      body_argum_.lqr_k[37] * (-leg_argum_[1].d_theta) +
+                      body_argum_.lqr_k[38] * (-body_argum_.pitch_before_zero));
 
           leg_argum_[0].tw =
               std::clamp(body_argum_.lqr_k[1] *
                              (-body_argum_.x_dot_hat + body_argum_.target_dot_x),
                          -fabsf(body_argum_.lqr_k[1] * param_.max_speed * s_limit_k),
                          fabsf(body_argum_.lqr_k[1] * param_.max_speed * s_limit_k)) +
-              body_argum_.lqr_k[4] * (-leg_argum_[0].theta + 0.0f) +
-              body_argum_.lqr_k[5] * (-leg_argum_[0].d_theta + 0.0f) +
-              body_argum_.lqr_k[6] * (-leg_argum_[1].theta + 0.0f) +
-              body_argum_.lqr_k[7] * (-leg_argum_[1].d_theta + 0.0f);
+              body_argum_.lqr_k[4] * (-leg_argum_[0].theta_before_zero) +
+              body_argum_.lqr_k[5] * (-leg_argum_[0].d_theta) +
+              body_argum_.lqr_k[6] * (-leg_argum_[1].theta_before_zero) +
+              body_argum_.lqr_k[7] * (-leg_argum_[1].d_theta);
 
           leg_argum_[1].tw =
               std::clamp(body_argum_.lqr_k[11] *
                              (-body_argum_.x_dot_hat + body_argum_.target_dot_x),
                          -fabsf(body_argum_.lqr_k[11] * param_.max_speed * s_limit_k),
                          fabsf(body_argum_.lqr_k[11] * param_.max_speed * s_limit_k)) +
-              body_argum_.lqr_k[14] * (-leg_argum_[0].theta + 0.0f) +
-              body_argum_.lqr_k[15] * (-leg_argum_[0].d_theta + 0.0f) +
-              body_argum_.lqr_k[16] * (-leg_argum_[1].theta + 0.0f) +
-              body_argum_.lqr_k[17] * (-leg_argum_[1].d_theta + 0.0f);
+              body_argum_.lqr_k[14] * (-leg_argum_[0].theta_before_zero) +
+              body_argum_.lqr_k[15] * (-leg_argum_[0].d_theta) +
+              body_argum_.lqr_k[16] * (-leg_argum_[1].theta_before_zero) +
+              body_argum_.lqr_k[17] * (-leg_argum_[1].d_theta);
 
           leg_argum_[0].f0 = std::clamp(12.0f / (leg_argum_[0].l0 - 0.135f) + 20, 0.0f,
                                         param_.static_f0[0] * 2.0f);
@@ -1163,29 +1335,22 @@ class Wheelleg
         }
       }
 
-      /* 侧向惯性力矩补偿=
-       * (机体质量*0.5+腿质心高度系数*腿长*腿重)*前进平移速度*旋转角速度*腿长/两轮距离,
-       * 注意角速度极性 */
-      /*单侧腿推力 =
-       * roll推力(交龙使用单环直接出力矩)+机体加腿静态重力+侧向惯性力矩补偿+pid控制默认腿长
-       */
-      /* 轮毂输出计算 */
       wheel_motor_out_[0] = -(leg_argum_[0].tw + leg_argum_[0].tw_adapt);
-      wheel_motor_out_[1] = (leg_argum_[1].tw + leg_argum_[1].tw_adapt);
-      /*偏置腿力矩补偿*/
+      wheel_motor_out_[1] = leg_argum_[1].tw + leg_argum_[1].tw_adapt;
+      /* 偏置腿力矩补偿 */
       this->leg_argum_[0].delta_tp = 0.0f;
       this->leg_argum_[1].delta_tp = 0.0f;
 
       auto result3 = vmc_left_->VMCinserve(-leg_argum_[0].phi1_, -leg_argum_[0].phi4_,
                                            -(leg_argum_[0].tp + leg_argum_[0].delta_tp),
-                                           leg_argum_[0].f0 - leg_argum_[0].spring_force);
+                                           leg_argum_[0].f0 - leg_argum_[0].spring_force);  // - spring_force，弹簧力已注释
       leg_argum_[0].t1 = std::get<0>(result3);
       leg_argum_[0].t2 = std::get<1>(result3);
 
       auto result4 =
           vmc_right_->VMCinserve(-leg_argum_[1].phi1_, -leg_argum_[1].phi4_,
                                  -(leg_argum_[1].tp + leg_argum_[1].delta_tp),
-                                 leg_argum_[1].f0 - leg_argum_[1].spring_force);
+                                 leg_argum_[1].f0 - leg_argum_[1].spring_force);  // - spring_force，弹簧力已注释
       leg_argum_[1].t1 = -std::get<0>(result4);
       leg_argum_[1].t2 = -std::get<1>(result4);
 
@@ -1193,19 +1358,32 @@ class Wheelleg
       hip_motor_out_[1] = leg_argum_[0].t2;
       hip_motor_out_[2] = leg_argum_[1].t1;
       hip_motor_out_[3] = leg_argum_[1].t2;
+
+      if (stair_phase1_to_stand)
+      {
+        // 回到 STAND 前清零上台阶阶段使用的腿长偏移，避免 STAND 的目标腿长多出 0.12 m。
+        leg_argum_[0].delta_l0 = 0.0f;
+        leg_argum_[1].delta_l0 = 0.0f;
+        leg_argum_[0].target_delta_l0 = 0.0f;
+        leg_argum_[1].target_delta_l0 = 0.0f;
+        body_argum_.stair_phase = 0;
+        body_argum_.stair_ready_flag = false;
+        body_argum_.leg_change_time = 0;
+        SetMode(STAND);
+      }
     }
     else if (current_mode_ == RESET)
     {
       /* 愚蠢的恢复模式 */
       leglength_pid_left_.SetOutLimit(300);
       leglength_pid_right_.SetOutLimit(300);
-      /*机体pitch翻倒 两种状态*/
-      if (body_argum_.pit_ > 0.87f)
+      /* 机体pitch翻倒两种状态 */
+      if (body_argum_.pitch_before_zero > 0.87f)
       {
-        /*机体roll存在两种形态 判断哪条腿先从云台摆过*/
+        /* 机体roll存在两种形态，判断哪条腿先从云台摆出 */
         if (eulr_.rol > 0.1f)
         {
-          /*让一条腿先到达目标*/
+          /* 让一条腿先到达目标 */
 
           if (fabsf(leg_argum_[0].target_theta + 1.57f / 4) < 0.05f)
           {
@@ -1220,7 +1398,7 @@ class Wheelleg
             leg_argum_[0].target_theta = RangeAnglePI(leg_argum_[0].target_theta);
           }
 
-          /*两条腿一起发力*/
+          /* 两条腿一起发力 */
         }
         else if (eulr_.rol < -0.1f)
         {
@@ -1246,27 +1424,29 @@ class Wheelleg
           leg_argum_[1].target_theta = RangeAnglePI(leg_argum_[1].target_theta);
           leg_argum_[0].target_theta = RangeAnglePI(leg_argum_[0].target_theta);
         }
-        /*保证腿伸长*/
+        /* 保证腿伸直 */
 
         leg_argum_[0].tp = 18 * this->theta_pid_left_.Calculate(
-                                    leg_argum_[0].target_theta, leg_argum_[0].theta, dt_);
+                                    leg_argum_[0].target_theta,
+                                    leg_argum_[0].theta_before_zero, dt_);
 
         leg_argum_[0].f0 =
-            20.0f + leglength_pid_left_.Calculate(0.34f, this->leg_argum_[0].l0,
+            20.0f + CalculateLegLengthPidLeft(0.34f, this->leg_argum_[0].l0,
                                                   this->leg_argum_[0].d_l0, this->dt_);
 
         leg_argum_[1].tp = 18 * this->theta_pid_right_.Calculate(
-                                    leg_argum_[1].target_theta, leg_argum_[1].theta, dt_);
+                                    leg_argum_[1].target_theta,
+                                    leg_argum_[1].theta_before_zero, dt_);
 
         leg_argum_[1].f0 =
-            20.0f + leglength_pid_right_.Calculate(0.34f, this->leg_argum_[1].l0,
+            20.0f + CalculateLegLengthPidRight(0.34f, this->leg_argum_[1].l0,
                                                    this->leg_argum_[1].d_l0, this->dt_);
       }
-      else if (body_argum_.pit_ < -0.87f)
+      else if (body_argum_.pitch_before_zero < -0.87f)
       {
         if (eulr_.rol > 0.1f)
         {
-          /*让一条腿先到达目标*/
+          /* 让一条腿先到达目标 */
 
           if (fabsf(leg_argum_[0].target_theta - 1.57f / 4) < 0.05f)
           {
@@ -1281,7 +1461,7 @@ class Wheelleg
             leg_argum_[0].target_theta = RangeAnglePI(leg_argum_[0].target_theta);
           }
 
-          /*两条腿一起发力*/
+          /* 两条腿一起发力 */
         }
         else if (eulr_.rol < -0.1f)
         {
@@ -1307,32 +1487,35 @@ class Wheelleg
         }
 
         leg_argum_[0].tp = 18 * this->theta_pid_left_.Calculate(
-                                    leg_argum_[0].target_theta, leg_argum_[0].theta, dt_);
+                                    leg_argum_[0].target_theta,
+                                    leg_argum_[0].theta_before_zero, dt_);
 
         leg_argum_[0].f0 =
-            20.0f + leglength_pid_left_.Calculate(0.34f, this->leg_argum_[0].l0,
+            20.0f + CalculateLegLengthPidLeft(0.34f, this->leg_argum_[0].l0,
                                                   this->leg_argum_[0].d_l0, this->dt_);
 
         leg_argum_[1].tp = 18 * this->theta_pid_right_.Calculate(
-                                    leg_argum_[1].target_theta, leg_argum_[1].theta, dt_);
+                                    leg_argum_[1].target_theta,
+                                    leg_argum_[1].theta_before_zero, dt_);
 
         leg_argum_[1].f0 =
-            20.0f + leglength_pid_right_.Calculate(0.34f, this->leg_argum_[1].l0,
+            20.0f + CalculateLegLengthPidRight(0.34f, this->leg_argum_[1].l0,
                                                    this->leg_argum_[1].d_l0, this->dt_);
       }
       else
       {
-        if (leg_argum_[0].theta < -1.57 / 2 or leg_argum_[0].theta > 1.57)
+        if (leg_argum_[0].theta_before_zero < -1.57 / 2 or
+            leg_argum_[0].theta_before_zero > 1.57)
         {
           leg_argum_[0].target_theta = RampBack(leg_argum_[0].target_theta, 0.0f, 0.005f);
           leg_argum_[0].target_theta = RangeAnglePI(leg_argum_[0].target_theta);
 
           leg_argum_[0].tp =
               10 * this->theta_pid_left_.Calculate(leg_argum_[0].target_theta,
-                                                   leg_argum_[0].theta, dt_);
+                                                   leg_argum_[0].theta_before_zero, dt_);
 
           leg_argum_[0].delta_l0 = 0.34f;
-          leg_argum_[0].f0 = leglength_pid_left_.Calculate(
+          leg_argum_[0].f0 = CalculateLegLengthPidLeft(
               leg_argum_[0].delta_l0, this->leg_argum_[0].l0, this->leg_argum_[0].d_l0,
               this->dt_);
         }
@@ -1344,26 +1527,27 @@ class Wheelleg
 
           leg_argum_[0].tp =
               10 * this->theta_pid_left_.Calculate(leg_argum_[0].target_theta,
-                                                   leg_argum_[0].theta, dt_);
+                                                   leg_argum_[0].theta_before_zero, dt_);
 
-          leg_argum_[0].delta_l0 = 0.05086f / cosf(leg_argum_[0].theta);
+          leg_argum_[0].delta_l0 = 0.05086f / cosf(leg_argum_[0].theta_before_zero);
           leg_argum_[0].delta_l0 = std::clamp(leg_argum_[0].delta_l0, -0.03f, 0.34f);
-          leg_argum_[0].f0 = -20.0f + leglength_pid_left_.Calculate(
+          leg_argum_[0].f0 = -20.0f + CalculateLegLengthPidLeft(
                                           leg_argum_[0].delta_l0, this->leg_argum_[0].l0,
                                           this->leg_argum_[0].d_l0, this->dt_);
         }
 
-        if (leg_argum_[1].theta < -1.57 / 2 or leg_argum_[1].theta > 1.57)
+        if (leg_argum_[1].theta_before_zero < -1.57 / 2 or
+            leg_argum_[1].theta_before_zero > 1.57)
         {
           leg_argum_[1].target_theta = RampBack(leg_argum_[1].target_theta, 0.0f, 0.005f);
           leg_argum_[1].target_theta = RangeAnglePI(leg_argum_[1].target_theta);
 
           leg_argum_[1].tp =
               10 * this->theta_pid_right_.Calculate(leg_argum_[1].target_theta,
-                                                    leg_argum_[1].theta, dt_);
+                                                    leg_argum_[1].theta_before_zero, dt_);
 
           leg_argum_[1].delta_l0 = 0.34f;
-          leg_argum_[1].f0 = leglength_pid_right_.Calculate(
+          leg_argum_[1].f0 = CalculateLegLengthPidRight(
               leg_argum_[1].delta_l0, this->leg_argum_[1].l0, this->leg_argum_[1].d_l0,
               this->dt_);
         }
@@ -1375,24 +1559,24 @@ class Wheelleg
 
           leg_argum_[1].tp =
               10 * this->theta_pid_right_.Calculate(leg_argum_[1].target_theta,
-                                                    leg_argum_[1].theta, dt_);
+                                                    leg_argum_[1].theta_before_zero, dt_);
 
-          leg_argum_[1].delta_l0 = 0.05086f / cosf(leg_argum_[1].theta);
+          leg_argum_[1].delta_l0 = 0.05086f / cosf(leg_argum_[1].theta_before_zero);
           leg_argum_[1].delta_l0 = std::clamp(leg_argum_[1].delta_l0, -0.03f, 0.34f);
-          leg_argum_[1].f0 = -20.0f + leglength_pid_right_.Calculate(
+          leg_argum_[1].f0 = -20.0f + CalculateLegLengthPidRight(
                                           leg_argum_[1].delta_l0, this->leg_argum_[1].l0,
                                           this->leg_argum_[1].d_l0, this->dt_);
         }
       }
       auto result3 = vmc_left_->VMCinserve(-leg_argum_[0].phi1_, -leg_argum_[0].phi4_,
                                            -leg_argum_[0].tp,
-                                           leg_argum_[0].f0 - leg_argum_[0].spring_force);
+                                           leg_argum_[0].f0 - leg_argum_[0].spring_force);  // - spring_force，弹簧力已注释
       leg_argum_[0].t1 = std::get<0>(result3);
       leg_argum_[0].t2 = std::get<1>(result3);
 
       auto result4 = vmc_right_->VMCinserve(
           -leg_argum_[1].phi1_, -leg_argum_[1].phi4_, -leg_argum_[1].tp,
-          leg_argum_[1].f0 - leg_argum_[1].spring_force);
+          leg_argum_[1].f0 - leg_argum_[1].spring_force);  // - spring_force，弹簧力已注释
       leg_argum_[1].t1 = -std::get<0>(result4);
       leg_argum_[1].t2 = -std::get<1>(result4);
 
@@ -1405,65 +1589,59 @@ class Wheelleg
     {
       leglength_pid_left_.SetOutLimit(300);
       leglength_pid_right_.SetOutLimit(300);
-      /*上台阶模式*/
+      /* 上台阶模式 */
       switch (body_argum_.stair_phase)
       {
         case 0:
-          leg_argum_[0].target_theta =
-              RampTowards(leg_argum_[0].target_theta, 1.57f, 0.01f);
-          leg_argum_[1].target_theta =
-              RampTowards(leg_argum_[1].target_theta, 1.57f, 0.01f);
-          leg_argum_[0].delta_l0 = 0.34f;
-          leg_argum_[1].delta_l0 = 0.34f;
-          if (fabsf(leg_argum_[0].target_theta - 1.57f) < 0.015f and
-              fabsf(leg_argum_[1].target_theta - 1.57f) < 0.015f)
+          leg_argum_[0].target_theta = 1.25f;
+          leg_argum_[1].target_theta = 1.25f;
+          leg_argum_[0].delta_l0 = RampTowards(leg_argum_[0].delta_l0, 0.12f, 0.002f);
+          leg_argum_[1].delta_l0 = RampTowards(leg_argum_[1].delta_l0, 0.12f, 0.002f);
+          if (leg_argum_[0].delta_l0 < 0.121f and leg_argum_[1].delta_l0 < 0.121f)
           {
             body_argum_.stair_phase = 1;
           }
           break;
         case 1:
-          leg_argum_[0].delta_l0 = RampTowards(leg_argum_[0].delta_l0, 0.12f, 0.002f);
-          leg_argum_[1].delta_l0 = RampTowards(leg_argum_[1].delta_l0, 0.12f, 0.002f);
-          if (leg_argum_[0].delta_l0 < 0.121f and leg_argum_[1].delta_l0 < 0.121f)
-          {
-            body_argum_.stair_phase = 2;
-          }
-          break;
-        case 2:
-          leg_argum_[0].target_theta =
-              RampTowards(leg_argum_[0].target_theta, 0.0f, 0.01f);
-          leg_argum_[1].target_theta =
-              RampTowards(leg_argum_[1].target_theta, 0.0f, 0.01f);
-          if (fabsf(leg_argum_[0].target_theta) < 0.015f and
-              fabsf(leg_argum_[1].target_theta) < 0.015f)
-          {
-            SetMode(RESET);
-          }
+          /* 阶段二已改由上方 LQR 分支控制；原自定义阶段二逻辑保留如下：
+           * leg_argum_[0].delta_l0 = 0.12f;
+           * leg_argum_[1].delta_l0 = 0.12f;
+           * leg_argum_[0].target_theta =
+           *     RampTowards(leg_argum_[0].target_theta, 0.0f, 0.01f);
+           * leg_argum_[1].target_theta =
+           *     RampTowards(leg_argum_[1].target_theta, 0.0f, 0.01f);
+           * if (fabsf(leg_argum_[0].target_theta) < 0.015f and
+           *     fabsf(leg_argum_[1].target_theta) < 0.015f)
+           * {
+           *   // 原逻辑：满足条件后进入 RESET。
+           *   // SetMode(RESET);
+           * }
+           */
           break;
         default:
           break;
       }
 
       leg_argum_[0].tp = 15 * theta_pid_left_.Calculate(leg_argum_[0].target_theta,
-                                                        leg_argum_[0].theta, dt_);
+                                                        leg_argum_[0].theta_before_zero, dt_);
       leg_argum_[1].tp = 15 * theta_pid_right_.Calculate(leg_argum_[1].target_theta,
-                                                         leg_argum_[1].theta, dt_);
+                                                         leg_argum_[1].theta_before_zero, dt_);
       leg_argum_[0].f0 =
-          1.5f * leglength_pid_left_.Calculate(leg_argum_[0].delta_l0, leg_argum_[0].l0,
+          1.5f * CalculateLegLengthPidLeft(leg_argum_[0].delta_l0, leg_argum_[0].l0,
                                                leg_argum_[0].d_l0, dt_);
       leg_argum_[1].f0 =
-          1.5f * leglength_pid_right_.Calculate(leg_argum_[1].delta_l0, leg_argum_[1].l0,
+          1.5f * CalculateLegLengthPidRight(leg_argum_[1].delta_l0, leg_argum_[1].l0,
                                                 leg_argum_[1].d_l0, dt_);
 
       auto result3 = vmc_left_->VMCinserve(-leg_argum_[0].phi1_, -leg_argum_[0].phi4_,
                                            -leg_argum_[0].tp,
-                                           leg_argum_[0].f0 - leg_argum_[0].spring_force);
+                                           leg_argum_[0].f0 - leg_argum_[0].spring_force);  // - spring_force，弹簧力已注释
       leg_argum_[0].t1 = std::get<0>(result3);
       leg_argum_[0].t2 = std::get<1>(result3);
 
       auto result4 = vmc_right_->VMCinserve(
           -leg_argum_[1].phi1_, -leg_argum_[1].phi4_, -leg_argum_[1].tp,
-          leg_argum_[1].f0 - leg_argum_[1].spring_force);
+          leg_argum_[1].f0 - leg_argum_[1].spring_force);  // - spring_force，弹簧力已注释
       leg_argum_[1].t1 = -std::get<0>(result4);
       leg_argum_[1].t2 = -std::get<1>(result4);
 
@@ -1489,6 +1667,12 @@ class Wheelleg
     switch (current_mode_)
     {
       case RELAX:
+        /* RELAX 下不产生任何反馈力矩：轮子放松、髋关节失能，
+         * 同时把算出来的反馈量清零，避免残留值被下游或调试接口当成有效输出。 */
+        leg_argum_[0].tw_adapt = 0.0f;
+        leg_argum_[1].tw_adapt = 0.0f;
+        wheel_motor_out_[0] = 0.0f;
+        wheel_motor_out_[1] = 0.0f;
         this->wheel_motor_[0]->Relax();
         this->wheel_motor_[1]->Relax();
         this->hip_motor_[0]->Disable();
@@ -1497,17 +1681,50 @@ class Wheelleg
         this->hip_motor_[3]->Disable();
 
         break;
+
+      // 零力矩模式（使能但不锁死、可以自由搬动）——暂不启用，实现保留在这里。
+      // Enabled zero-torque mode (free to move) — disabled for now; the implementation is kept
+      // here. 需要时恢复下面的 case FREE，并给 Mode/WheellegEvent 加上 FREE 和对应绑定。
+      // Restore this case and add FREE to Mode/WheellegEvent (plus a binding) to re-enable it.
+      //
+      // case FREE:
+      //   this->wheel_motor_[0]->Relax();
+      //   this->wheel_motor_[1]->Relax();
+      //   for (int i = 0; i < 4; i++)
+      //   {
+      //     dmmotor_cmd_[i].mode = Motor::ControlMode::MODE_MIT;
+      //     dmmotor_cmd_[i].position = 0.0f;
+      //     dmmotor_cmd_[i].velocity = 0.0f;
+      //     dmmotor_cmd_[i].kp = 0.0f;
+      //     dmmotor_cmd_[i].kd = 0.0f;
+      //     dmmotor_cmd_[i].torque = 0.0f;
+      //     if (this->hip_motor_[i]->GetFeedback().state == 1)
+      //     {
+      //       this->hip_motor_[i]->Control(dmmotor_cmd_[i]);
+      //     }
+      //     else
+      //     {
+      //       this->hip_motor_[i]->Enable();
+      //     }
+      //   }
+      //   break;
+
       case STAND:
       case ROTOR:
+      {
+        bool hip_offline = false;
+        for (int i = 0; i < 4; i++)
+        {
+          if (this->hip_motor_[i]->GetFeedback().state != 1)
+          {
+            hip_offline = true;
+          }
+        }
 
-        if (!body_argum_.c620_ready_flag_ or
-            (this->hip_motor_[0]->GetFeedback().state != 1 or
-             this->hip_motor_[1]->GetFeedback().state != 1 or
-             this->hip_motor_[2]->GetFeedback().state != 1 or
-             this->hip_motor_[3]->GetFeedback().state != 1) or
-            (fabsf(leg_argum_[0].theta) > 1.57f / 1.5f or
-             fabsf(leg_argum_[1].theta) > 1.57f / 1.5f) or
-            fabsf(body_argum_.pit_) > 1.0f)
+        if (!body_argum_.c620_ready_flag_ or hip_offline or
+            (fabsf(leg_argum_[0].theta_before_zero) > 1.57f / 1.5f or
+             fabsf(leg_argum_[1].theta_before_zero) > 1.57f / 1.5f) or
+            fabsf(body_argum_.pitch_before_zero) > 1.0f)
         {
           this->wheel_motor_[0]->Relax();
           this->wheel_motor_[1]->Relax();
@@ -1515,6 +1732,7 @@ class Wheelleg
           this->hip_motor_[1]->Disable();
           this->hip_motor_[2]->Disable();
           this->hip_motor_[3]->Disable();
+          /* 翻倒 / 关节未使能 / 掉线 → 进入自动起身。 */
           SetMode(RESET);
         }
         else
@@ -1527,24 +1745,17 @@ class Wheelleg
 
           for (int i = 0; i < 4; i++)
           {
-            if (this->hip_motor_[i]->GetFeedback().state == 1)
-            {
-              dmmotor_cmd_[i].torque = hip_motor_out_[i];
-              dmmotor_cmd_[i].kd = 1.0f;
-              hip_motor_[i]->Control(dmmotor_cmd_[i]);
-            }
-            else if (this->hip_motor_[i]->GetFeedback().state == 0)
-            {
-              this->hip_motor_[i]->Enable();
-            }
-            else
-            {
-              this->hip_motor_[i]->ClearError();
-            }
+            dmmotor_cmd_[i].torque = hip_motor_out_[i];
+            dmmotor_cmd_[i].kd = 0.0f;
+            hip_motor_[i]->Control(dmmotor_cmd_[i]);
           }
         }
 
         break;
+      }
+
+      /* 翻倒起身的电机下发已注释；翻倒现在直接进 RELAX。
+       * 恢复时删掉 #if 0 与 #endif。*/
       case RESET:
         this->wheel_motor_[0]->Relax();
         this->wheel_motor_[1]->Relax();
@@ -1569,9 +1780,10 @@ class Wheelleg
               this->hip_motor_[i]->ClearError();
             }
           }
-          if (fabsf(leg_argum_[0].theta) < 0.15f and
-              fabsf(leg_argum_[1].theta) < 0.15f and leg_argum_[0].l0 < 0.17f and
-              leg_argum_[1].l0 < 0.17f and body_argum_.pit_ < 1.0f and
+          if (fabsf(leg_argum_[0].theta_before_zero) < 0.10f and
+              fabsf(leg_argum_[1].theta_before_zero) < 0.10f and
+              leg_argum_[0].l0 < 0.17f and leg_argum_[1].l0 < 0.17f and
+              body_argum_.pitch_before_zero < 1.0f and
               (this->hip_motor_[0]->GetFeedback().state == 1 and
                this->hip_motor_[1]->GetFeedback().state == 1 and
                this->hip_motor_[2]->GetFeedback().state == 1 and
@@ -1594,14 +1806,26 @@ class Wheelleg
         break;
 
       case STAIR:
-        this->wheel_motor_[0]->Relax();
-        this->wheel_motor_[1]->Relax();
+        if (body_argum_.stair_phase == 1)
+        {
+          /* 阶段二使用 LQR 输出，轮子不再 Relax。 */
+          for (int i = 0; i < 2; i++)
+          {
+            this->rmmotor_cmd_[i].torque = wheel_motor_out_[i];
+            this->wheel_motor_[i]->Control(rmmotor_cmd_[i]);
+          }
+        }
+        else
+        {
+          this->wheel_motor_[0]->Relax();
+          this->wheel_motor_[1]->Relax();
+        }
         for (int i = 0; i < 4; i++)
         {
           if (this->hip_motor_[i]->GetFeedback().state == 1)
           {
             dmmotor_cmd_[i].torque = hip_motor_out_[i];
-            dmmotor_cmd_[i].kd = 3.0f;
+            dmmotor_cmd_[i].kd = (body_argum_.stair_phase == 1) ? 0.0f : 3.0f;
             hip_motor_[i]->Control(dmmotor_cmd_[i]);
           }
           else if (this->hip_motor_[i]->GetFeedback().state == 0)
@@ -1615,6 +1839,7 @@ class Wheelleg
         }
         break;
 
+      /* 跳跃模式下发轮和关节电机命令。 */
       case JUMP:
         for (int i = 0; i < 2; i++)
         {
@@ -1639,6 +1864,9 @@ class Wheelleg
           }
         }
 
+        break;
+
+      default:
         break;
     }
   }
@@ -1844,7 +2072,12 @@ class Wheelleg
       case WheellegEvent::SET_MODE_RESET:
         SetMode(Mode::RESET);
         break;
+      /* 仅允许从站立模式触发跳跃。 */
       case WheellegEvent::SET_MODE_JUMP:
+        if (current_mode_ != Mode::STAND)
+        {
+          break;
+        }
         SetMode(Mode::JUMP);
         break;
       default:
@@ -1862,6 +2095,7 @@ class Wheelleg
    */
   void SetMode(Mode mode)
   {
+
     if (mode == current_mode_)
     {
       return;
@@ -1872,6 +2106,7 @@ class Wheelleg
     }
     if (mode == RESET)
     {
+      this->num++;
       this->event_handler_.Active(Wheellegmode::NOW_MODE_RESET);
     }
     if ((current_mode_ == RELAX or current_mode_ == RESET) and mode != RELAX)
@@ -1883,7 +2118,6 @@ class Wheelleg
       theta_pid_left_.Reset();
       theta_pid_right_.Reset();
       roll_pid_.Reset();
-      body_argum_.target_x = body_argum_.xhat;
       body_argum_.target_dot_x = 0.0f;
       body_argum_.xhat = 0.0f;
       body_argum_.x_dot_hat = 0.0f;
@@ -1896,8 +2130,13 @@ class Wheelleg
     {
       body_argum_.jump_start_time = LibXR::Timebase::GetMicroseconds();
     }
-    leg_argum_[0].target_theta = leg_argum_[0].theta;
-    leg_argum_[1].target_theta = leg_argum_[1].theta;
+    if (mode == STAIR)
+    {
+      theta_pid_left_.Reset();
+      theta_pid_right_.Reset();
+    }
+    leg_argum_[0].target_theta = leg_argum_[0].theta_before_zero;
+    leg_argum_[1].target_theta = leg_argum_[1].theta_before_zero;
     current_mode_ = mode;
   }
 
@@ -1918,33 +2157,16 @@ class Wheelleg
   }
 
   /**
-   * @brief 自适应融合滤波：按轮速推算的角速度与陀螺仪角速度的偏差调整系数，
-   *        融合轮速与加速度积分。
-   *        Adaptive fusion filter: adjust the gain from the deviation between the
-   *        wheel-derived angular velocity and the gyroscope angular velocity, and fuse
-   *        the wheel speed with the integrated acceleration.
-   *
-   * @param wz 轮速推算的机体角速度。
-   *           Body angular velocity derived from the wheel speeds.
-   * @param gyro_z 陀螺仪 z 轴角速度。
-   *               Gyroscope z-axis angular velocity.
-   * @param speed 轮速推算的速度。
-   *              Speed derived from the wheel speeds.
-   * @param accl 加速度。
-   *             Acceleration.
-   * @param dt_ 周期，单位 s。
-   *            Period in s.
-   * @return 融合后的速度估计。
-   *         The fused speed estimate.
+   * @brief 按轮速推算的偏航角速度和陀螺仪的偏差融合轮速与 IMU 加速度预测。
+   *        Fuse wheel speed and acceleration prediction using yaw-rate disagreement.
    */
-  float AdaptFilter(float wz, float gyro_z, float speed, float accl, float dt_)
+  float AdaptFilter(float wz, float gyro_z, float speed, float accl, float dt)
   {
-    adaptfilter_argum_.xhatminus = adaptfilter_argum_.xhat + accl * dt_;
+    adaptfilter_argum_.xhatminus = adaptfilter_argum_.xhat + accl * dt;
     adaptfilter_argum_.error = fabs(wz - gyro_z);
-    adaptfilter_argum_.k1 =
-        0.00182238811503557f *
-        powf(M_E, 8.78806145711193f * adaptfilter_argum_.error / 3.0f);
-    adaptfilter_argum_.k1 = std::clamp(adaptfilter_argum_.k1, 0.0f, 1.0f);
+    // The gain is already saturated at 2 rad/s; cap the input to avoid expf overflow.
+    const float ERROR = std::min(adaptfilter_argum_.error, 2.0f);
+    adaptfilter_argum_.k1 = std::clamp(3.3626e-10f * expf(11.0f * ERROR), 0.0f, 1.0f);
     adaptfilter_argum_.xhat =
         speed + adaptfilter_argum_.k1 * (adaptfilter_argum_.xhatminus - speed);
     return adaptfilter_argum_.xhat;
@@ -1976,11 +2198,11 @@ class Wheelleg
    * @brief 以不超过 `max_step` 的步长从 `current` 向 `target` 逼近。
    *        Approach `target` from `current` with a step of at most `max_step`.
    *
-   * @param current 当前值。
+   * @param current 当前值
    *                Current value.
-   * @param target 目标值。
+   * @param target 目标值
    *               Target value.
-   * @param max_step 最大步长。
+   * @param max_step 最大步长
    *                 Maximum step.
    * @return 逼近一步后的值。
    *         The value after one step.
@@ -2001,17 +2223,17 @@ class Wheelleg
 
   /**
    * @brief `current` 与 `target` 的差超过 `max_step` 时返回 `current - max_step`，
-   *        否则返回 `target`。
+   *        否则返回 target。
    *        Return `current - max_step` when the difference between `current` and `target`
    *        exceeds `max_step`, otherwise return `target`.
    *
-   * @param current 当前值。
+   * @param current 当前值
    *                Current value.
-   * @param target 目标值。
+   * @param target 目标值
    *               Target value.
-   * @param max_step 最大步长。
+   * @param max_step 最大步长
    *                 Maximum step.
-   * @return 计算结果。
+   * @return 计算结果
    *         The result.
    */
   float RampBack(float current, float target, float max_step)
@@ -2026,17 +2248,17 @@ class Wheelleg
 
   /**
    * @brief `current` 与 `target` 的差超过 `max_step` 时返回 `current + max_step`，
-   *        否则返回 `target`。
+   *        否则返回 target。
    *        Return `current + max_step` when the difference between `current` and `target`
    *        exceeds `max_step`, otherwise return `target`.
    *
-   * @param current 当前值。
+   * @param current 当前值
    *                Current value.
-   * @param target 目标值。
+   * @param target 目标值
    *               Target value.
-   * @param max_step 最大步长。
+   * @param max_step 最大步长
    *                 Maximum step.
-   * @return 计算结果。
+   * @return 计算结果
    *         The result.
    */
   float RampForaward(float current, float target, float max_step)
@@ -2050,6 +2272,20 @@ class Wheelleg
   }
 
  private:
+  float CalculateLegLengthPidLeft(float target, float feedback, float feedback_rate, float dt)
+  {
+    leglength_pid_out_left_ =
+        leglength_pid_left_.Calculate(target, feedback, feedback_rate, dt);
+    return leglength_pid_out_left_;
+  }
+
+  float CalculateLegLengthPidRight(float target, float feedback, float feedback_rate, float dt)
+  {
+    leglength_pid_out_right_ =
+        leglength_pid_right_.Calculate(target, feedback, feedback_rate, dt);
+    return leglength_pid_out_right_;
+  }
+
   WheellegParam param_;
   Mode current_mode_ = RELAX;
   LibXR::Event event_handler_;
@@ -2066,43 +2302,47 @@ class Wheelleg
 
   struct
   {
-    float single_x_dot;                                     /*单侧轮位移*/
+    float single_x_dot;  /* 单侧轮速 */
     float phi1_, phi4_;                                     /*关节角度*/
     float omega1_, omega4_;                                 /*关节角速度*/
     float l0, d_l0;                                         /*腿长*/
-    float theta, d_theta;                                   /*虚拟腿角度*/
+    float theta, d_theta;  /* LQR 用的虚拟腿角和角速度 */
+    float theta_before_zero;  /* VMC 几何和原模式阈值使用的腿角 */
     float tw, tp;                                           /*控制力矩*/
-    float x_dot_pred, tw_adapt;                             /*防打滑*/
-    float tw_yaw_lim, tp_yaw_lim, tw_s_lim, tp_s_lim;       /*移动输出限制*/
-    float f0, fn, f1;                                       /*支持力正逆*/
+    float tw_dbg_[6];  /* 调试：轮力矩分项[移动/yaw/θ/dθ/pit+gyro/总] */
+    float x_dot_pred, tw_adapt;  /* 防打滑 */
+    float tw_yaw_lim, tp_yaw_lim, tw_s_lim, tp_s_lim;       /* 速度输出限制 */
+    float f0, fn, f1;  /* 支持力正解 */
     float spring_force;                                     /*弹簧推力*/
     bool onground_flag_ = false;                            /*离地标志*/
+    uint8_t airborne_count_ = 0;  /* 单腿离地防抖计数，范围 0～5 */
     float t1, t2;                                           /*关节输出*/
-    float target_delta_l0, delta_l0 = 0, delta_tp, delta_f; /*部分过度项*/
-    float target_theta;                                     /*恢复模式腿角度*/
+    float target_delta_l0, delta_l0 = 0, delta_tp, delta_f; /* 部分过渡项 */
+    float target_theta;  /* 恢复模式腿角 */
   } leg_argum_[2];
 
   struct
   {
-    /*机体状态*/
+    /* 机体状态 */
     float yaw_, pit_, gyro_;
-    float s_k_offset, theta_k_offset_, pit_k_offset_;
+    float pitch_before_zero;  /* 起身、跳跃和保护阈值使用的原俯仰坐标 */
+    float theta_k_offset_, pit_k_offset_;
     float roll_out;
-    float target_x, target_dot_x;
-    /*位移相关*/
+    float target_dot_x;
+    float s_k_offset = 0.0f;  /* xhat 的零点读数，单位 m */
+    float target_x = 0.0f;  /* 校正坐标系内的目标位移 */
     float xhat = 0, x_dot_hat = 0;
-    float x_dot;
+    float x_dot = 0.0f;
     float expspeed = 0.0f;
     uint16_t limit_power = 0;
     /*旋转相关*/
-    float wz;
+    float wz = 0.0f;
     float target_yaw = 0.0f, target_yaw_dot = 0.0f;
     uint8_t yaw_switch_time = 0;
     bool yaw_switch_flag = false;
     /*离地相关*/
     bool stair_ready_flag = false; /*准备上台阶的标志*/
     uint16_t leg_change_time = 0;  /*腿长变换时间*/
-    float flytime_ = 0.0f;
     uint32_t jump_start_time = 0;
     uint32_t jump_time = 0;
     /*K反馈系数矩阵*/
@@ -2115,11 +2355,56 @@ class Wheelleg
 
   struct
   {
-    float k1, k2;
-    float error;
-    float xhat = 0;
-    float xhatminus = 0;
+    float k1 = 0.0f;
+    float error = 0.0f;
+    float xhat = 0.0f;
+    float xhatminus = 0.0f;
   } adaptfilter_argum_;
+
+  /* ToF 测距结果（CAN 0x600） */
+  static constexpr uint32_t TOF_CAN_ID = 0x600U;
+  LibXR::CAN* tof_can_ = nullptr;
+  LibXR::CAN::Callback tof_rx_cb_;
+  volatile float tof_distance_m_ = 0.0f;   /*距离，单位 m，来自 data[0..3] float32 小端*/
+  volatile uint16_t tof_distance_mm_ = 0;  /*距离，单位 mm，来自 data[4..5] uint16 小端*/
+  volatile uint32_t tof_rx_count_ = 0;     /*收到的 0x600 帧计数，长时间不变说明没收到*/
+  volatile uint32_t tof_last_id_ = 0;      /*最近一帧的 ID，便于确认帧类型*/
+
+  static void OnTofRxStatic(bool in_isr, Wheelleg* self,
+                            const LibXR::CAN::ClassicPack& pack)
+  {
+    UNUSED(in_isr);
+    if (self != nullptr)
+    {
+      self->OnTofRx(pack);
+    }
+  }
+
+  void OnTofRx(const LibXR::CAN::ClassicPack& pack)
+  {
+    /* 只认标准帧 0x600，DLC 至少 6 */
+    if (pack.id != TOF_CAN_ID or pack.dlc < 6)
+    {
+      return;
+    }
+
+    /* data[0..3]：float32 距离，小端，单位 m */
+    uint32_t raw_m = static_cast<uint32_t>(pack.data[0]) |
+                     (static_cast<uint32_t>(pack.data[1]) << 8) |
+                     (static_cast<uint32_t>(pack.data[2]) << 16) |
+                     (static_cast<uint32_t>(pack.data[3]) << 24);
+    float m = 0.0f;
+    memcpy(&m, &raw_m, sizeof(m));
+
+    /* data[4..5]：uint16 距离，小端，单位 mm */
+    uint16_t mm = static_cast<uint16_t>(static_cast<uint16_t>(pack.data[4]) |
+                                        (static_cast<uint16_t>(pack.data[5]) << 8));
+
+    this->tof_distance_m_ = m;
+    this->tof_distance_mm_ = mm;
+    this->tof_rx_count_++;
+    this->tof_last_id_ = pack.id;
+  }
 
   std::array<DMMotor*, 4> hip_motor_;
   std::array<RMMotor*, 2> wheel_motor_;
@@ -2148,5 +2433,7 @@ class Wheelleg
 
   LibXR::Mutex mutex_;
   const char* chassis_cmd_topic_name_ = nullptr;
+  bool position_feedback_enabled_ = false;  /* STAND 且遥控杆回中时启用位置反馈 */
   LibXR::Thread thread_;
+  uint64_t num=0;
 };
