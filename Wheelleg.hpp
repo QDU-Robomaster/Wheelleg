@@ -5,7 +5,7 @@
 module_description: 轮腿底盘控制模块：四个达妙关节电机驱动左右五连杆腿，两个大疆轮毂电机驱动左右轮 / Wheel-leg chassis control Module with four DM hip motors driving the two five-bar legs and two DJI hub motors driving the wheels
 depends:
 - id: QDU-Robomaster/LegVmc
-  ref: same-or-dev
+  ref: afc9bf959d9846ec75f2be8cdadc5e67c1a8cc8a
 - id: QDU-Robomaster/DMMotor
   ref: same-or-dev
 - id: QDU-Robomaster/RMMotor
