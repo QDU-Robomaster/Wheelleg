@@ -74,7 +74,7 @@ Wheelleg(CMD& cmd,
 - `pid_leglength_left_param` / `pid_leglength_right_param`：腿长 PID（`LibXR::PID<float>::Param`），默认 `p = 900`、`d = 50`、`i_limit = 50`、`out_limit = 300`。
 - `pid_theta_left_param` / `pid_theta_right_param`：左右腿摆角 PID（`RESET` / `STAIR` 模式使用），默认 `p = 15`、`out_limit = 5`。
 - `pid_roll_param`：roll PID，默认 `k = 1200`、`p = 1`、`i = 0.1`、`d = 0.6`、`out_limit = 100`、`cycle = true`。
-- `hip_leftfront_param` / `hip_leftback_param` / `hip_rightfront_param` / `hip_rightback_param`：`DMMotor::Param`，默认型号 `MOTOR_DM8009`、`reverse = true`，CAN ID 分别为 1、2、4、3。
+- `hip_leftfront_param` / `hip_leftback_param` / `hip_rightfront_param` / `hip_rightback_param`：`DMMotor::Param`，采用 DM8009 对应量程（P/V/T = 12.56637 rad / 45 rad/s / 54 N·m）、MIT 模式和 `reverse = true`，CAN ID 分别为 1、2、4、3。
 - `robot_param`（`WheellegParam`）：
   - `mech_zero`：四个关节电机零点偏置，rad，默认全 0。
   - `static_l0`：左右腿基础腿长，m，默认 `0.15`。
@@ -99,7 +99,7 @@ Configuration parameters (`Param`, the defaults are in the YAML of section 4):
 - `pid_leglength_left_param` / `pid_leglength_right_param`: leg-length PIDs (`LibXR::PID<float>::Param`), default `p = 900`, `d = 50`, `i_limit = 50`, `out_limit = 300`.
 - `pid_theta_left_param` / `pid_theta_right_param`: swing-angle PIDs of the left and right legs (used in the `RESET` / `STAIR` modes), default `p = 15`, `out_limit = 5`.
 - `pid_roll_param`: roll PID, default `k = 1200`, `p = 1`, `i = 0.1`, `d = 0.6`, `out_limit = 100`, `cycle = true`.
-- `hip_leftfront_param` / `hip_leftback_param` / `hip_rightfront_param` / `hip_rightback_param`: `DMMotor::Param`, default model `MOTOR_DM8009`, `reverse = true`, CAN IDs 1, 2, 4 and 3 respectively.
+- `hip_leftfront_param` / `hip_leftback_param` / `hip_rightfront_param` / `hip_rightback_param`: `DMMotor::Param` with the DM8009 ranges (P/V/T = 12.56637 rad / 45 rad/s / 54 N·m), MIT mode, and `reverse = true`; CAN IDs are 1, 2, 4 and 3 respectively.
 - `robot_param` (`WheellegParam`):
   - `mech_zero`: zero offsets of the four hip motors in rad, default all 0.
   - `static_l0`: base leg length of the left and right legs in m, default `0.15`.
@@ -202,21 +202,33 @@ modules:
             out_limit: 100.0f
             cycle: true
           hip_leftfront_param:
-            model: DMMotor::Model::MOTOR_DM8009
-            reverse: true
             can_id: 1
+            reverse: true
+            control_type: DMMotor::ControlType::MIT
+            p_max: 12.56637f
+            v_max: 45.0f
+            t_max: 54.0f
           hip_leftback_param:
-            model: DMMotor::Model::MOTOR_DM8009
-            reverse: true
             can_id: 2
+            reverse: true
+            control_type: DMMotor::ControlType::MIT
+            p_max: 12.56637f
+            v_max: 45.0f
+            t_max: 54.0f
           hip_rightfront_param:
-            model: DMMotor::Model::MOTOR_DM8009
-            reverse: true
             can_id: 4
-          hip_rightback_param:
-            model: DMMotor::Model::MOTOR_DM8009
             reverse: true
+            control_type: DMMotor::ControlType::MIT
+            p_max: 12.56637f
+            v_max: 45.0f
+            t_max: 54.0f
+          hip_rightback_param:
             can_id: 3
+            reverse: true
+            control_type: DMMotor::ControlType::MIT
+            p_max: 12.56637f
+            v_max: 45.0f
+            t_max: 54.0f
           robot_param:
             mech_zero: '{0.0f, 0.0f, 0.0f, 0.0f}'
             static_l0: '{0.15f, 0.15f}'
